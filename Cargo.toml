@@ -1,0 +1,24 @@
+[package]
+name = "candle"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lsm303agr = "1.1.0"
+
+microbit = "0.16.0"
+
+embedded-hal = "1.0.0"
+panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+
+defmt-rtt = "1.1.0"
+defmt = "1.0.1"
+
+[profile.release]
+debug = 2         # retain debug symbols for use by defmt
+lto = true        # https://doc.rust-lang.org/cargo/reference/profiles.html#lto
+opt-level = 2     # https://doc.rust-lang.org/cargo/reference/profiles.html#opt-level
+codegen-units = 1 # https://github.com/johnthagen/min-sized-rust?tab=readme-ov-file#reduce-parallel-code-generation-units-to-increase-optimization

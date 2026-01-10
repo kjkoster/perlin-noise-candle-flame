@@ -1,0 +1,18 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "check": {
+          "target": "thumbv6m-none-eabi", // see .cargo/config.toml
+          "allTargets": false,
+          "bins": true,
+        },
+        "cargo": {
+          "target": "thumbv6m-none-eabi", // see .cargo/config.toml
+          "bins": true,
+          "allTargets": false,
+        },
+      },
+    },
+  },
+}
