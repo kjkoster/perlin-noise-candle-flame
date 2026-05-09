@@ -9,13 +9,10 @@ lsm303agr = "1.1.0"
 microbit = "0.16.0"
 
 embedded-hal = "1.0.0"
-panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+panic-halt = "1.0.0"
 
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
-
-defmt-rtt = "1.1.0"
-defmt = "1.0.1"
 
 [profile.release]
 debug = 2         # retain debug symbols for use by defmt
