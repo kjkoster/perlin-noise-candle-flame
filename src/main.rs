@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::AtomicU32;
 use cortex_m_rt::entry;
+use defmt::{info, timestamp};
+use defmt_rtt as _;
 use embedded_hal::{delay::DelayNs, digital::OutputPin};
 use lsm303agr::{
     AccelMode::HighResolution, AccelOutputDataRate::Hz100, Lsm303agr, interface::I2cInterface,
@@ -19,9 +22,15 @@ use microbit::{
         timer::OneShot,
         twi::Twi,
     },
-    pac::{TIMER0, TWI0, twi0::frequency::FREQUENCY_A::K100},
+    pac::{TIMER0, TIMER1, TWI0, twi0::frequency::FREQUENCY_A::K100},
 };
 use panic_halt as _;
+
+static FRAME_COUNTER: AtomicU32 = AtomicU32::new(0);
+timestamp!(
+    "{=u32}",
+    FRAME_COUNTER.load(core::sync::atomic::Ordering::Relaxed)
+);
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
 pub struct Leds {
@@ -29,44 +38,23 @@ pub struct Leds {
     lower_yellow: P0_20<Output<PushPull>>,
     upper_red: P0_01<Output<PushPull>>,
     upper_yellow: P0_18<Output<PushPull>>,
-} // so, yeah...
-
-static mut RNG_STATE: u32 = 0x12345678;
-fn rand_u32() -> u32 {
-    unsafe {
-        RNG_STATE = RNG_STATE.wrapping_mul(1664525).wrapping_add(1013904223);
-        RNG_STATE
-    }
-}
-
-fn rand_range(max: u32) -> u32 {
-    rand_u32() % max
-}
-
-trait SetBool {
-    fn set_bool(&mut self, high: bool);
-}
-
-impl<T: OutputPin> SetBool for T {
-    fn set_bool(&mut self, on: bool) {
-        // we deal with active-low here
-        if on {
-            self.set_low().ok();
-        } else {
-            self.set_high().ok();
-        }
-    }
 }
 
 #[entry]
 fn main() -> ! {
+    info!("board is starting up");
     let board = Board::take().expect("unable to connect to board");
 
-    // In order to sleep between steps, we can use one of the board's timers.
+    info!("setting up timers");
+    let mut motion_sensor_delay_source: Timer<TIMER0, OneShot> = Timer::new(board.TIMER0);
+    let mut scheduling_timer: Timer<TIMER1, OneShot> = Timer::new(board.TIMER1); // XXX will use Periodc once we build the scheduler
 
-    let mut timer: Timer<TIMER0, OneShot> = Timer::new(board.TIMER0);
+    // There is a timing issue between the board powering up and setting up the
+    // board's I²C bus. Empirical testing shows that adding a sleep here makes
+    // the board initialise reliably.
 
-    timer.delay_ms(100); // wait 50 ms after power on HACK TODO XXX
+    info!("allowing peripherals to settle after boot");
+    scheduling_timer.delay_ms(100);
 
     // The Micro:bit V1.3 and older use an MMA8652 instead of the LSM303AGR. The
     // LSM303AGR was introduced with hardware revision 1.5. The hardware
@@ -82,7 +70,8 @@ fn main() -> ! {
     // revision number to get the details of that specific hardware version of
     // the board.
 
-    let i2c = { Twi::new(board.TWI0, board.i2c.into(), K100) };
+    info!("setting up motion sensor");
+    let i2c = Twi::new(board.TWI0, board.i2c.into(), K100);
     let mut sensor: Sensor = Lsm303agr::new_with_i2c(i2c);
     let id = sensor
         .accelerometer_id()
@@ -94,17 +83,13 @@ fn main() -> ! {
     );
     sensor.init().expect("unable to initialise the sensor");
     sensor
-        .set_accel_mode_and_odr(&mut timer, HighResolution, Hz100)
+        .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
         .expect("unable to set mode and output data rate");
 
     let mut previous_reading = sensor
         .acceleration()
         .expect("unable to read sensor")
         .xyz_mg();
-
-    // lower yellow is special: only if the lower part of the flame was hot
-    // enough can the top part light.
-    let mut previous_lower_yellow = false;
 
     let mut leds: Leds = Leds {
         lower_red: board.edge.e01.into_push_pull_output(High),
@@ -113,51 +98,17 @@ fn main() -> ! {
         upper_yellow: board.edge.e08.into_push_pull_output(High),
     };
 
+    info!("entering main loop");
     loop {
-        let motion = runtime_step(
-            &mut sensor,
-            &mut previous_reading,
-            &mut previous_lower_yellow,
-            &mut leds,
-        );
-        timer.delay_ms(rand_range(if motion { 40 } else { 300 }) + 20);
+        let reading = sensor
+            .acceleration()
+            .expect("unable to sample sensor")
+            .xyz_mg();
+
+        let delta_x = (reading.0 - previous_reading.0).abs();
+        let delta_y = (reading.1 - previous_reading.1).abs();
+        let delta_z = (reading.2 - previous_reading.2).abs();
+
+        let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
     }
-}
-
-fn runtime_step(
-    sensor: &mut Sensor,
-    previous_reading: &mut (i32, i32, i32),
-    previous_lower_yellow: &mut bool,
-    leds: &mut Leds,
-) -> bool {
-    let reading = sensor
-        .acceleration()
-        .expect("unable to sample sensor")
-        .xyz_mg();
-
-    let delta_x = (reading.0 - previous_reading.0).abs();
-    let delta_y = (reading.1 - previous_reading.1).abs();
-    let delta_z = (reading.2 - previous_reading.2).abs();
-
-    let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
-
-    leds.lower_red
-        .set_bool(rand_range(100) < if motion { 50 } else { 15 });
-
-    let lower_yellow = rand_range(100) < if motion { 70 } else { 20 };
-    leds.lower_yellow.set_bool(lower_yellow);
-
-    if *previous_lower_yellow || lower_yellow {
-        leds.upper_red
-            .set_bool(rand_range(100) < if motion { 30 } else { 5 });
-        leds.upper_yellow
-            .set_bool(rand_range(100) < if motion { 50 } else { 10 });
-    } else {
-        leds.upper_red.set_bool(false);
-        leds.upper_yellow.set_bool(false);
-    }
-
-    *previous_reading = reading;
-    *previous_lower_yellow = lower_yellow;
-    motion
 }
