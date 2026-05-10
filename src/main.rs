@@ -171,8 +171,12 @@ fn main() -> ! {
         .expect("unable to read sensor")
         .xyz_mg();
 
-    const TICK_PRESCALER: u32 = 2083;
-    info!("starting tick timer at ~{} Hz", 1_000_000 / TICK_PRESCALER);
+    const TICK_PRESCALER: u32 = 625;
+    info!(
+        "starting tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
+        1_000_000 / TICK_PRESCALER,
+        1_000_000 / TICK_PRESCALER / 16,
+    );
     let mut tick_timer: Timer<TIMER1, Periodic> = Timer::periodic(board.TIMER1);
     tick_timer.enable_interrupt();
     tick_timer.start(TICK_PRESCALER);
