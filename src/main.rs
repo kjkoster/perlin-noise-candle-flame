@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::AtomicU32;
+use cortex_m::asm::wfi;
 use cortex_m_rt::entry;
 use defmt::{info, timestamp};
 use defmt_rtt as _;
-use embedded_hal::{delay::DelayNs, digital::OutputPin};
+use embedded_hal::delay::DelayNs;
 use lsm303agr::{
     AccelMode::HighResolution, AccelOutputDataRate::Hz100, Lsm303agr, interface::I2cInterface,
     mode::MagOneShot,
@@ -14,30 +14,100 @@ use microbit::{
     Board,
     hal::{
         Timer,
-        gpio::{
-            Level::High,
-            Output, PushPull,
-            p0::{P0_01, P0_02, P0_18, P0_20},
-        },
-        timer::OneShot,
+        timer::{OneShot, Periodic},
         twi::Twi,
     },
-    pac::{TIMER0, TIMER1, TWI0, twi0::frequency::FREQUENCY_A::K100},
+    pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K100},
 };
-use panic_halt as _;
+use panic_probe as _;
 
-static FRAME_COUNTER: AtomicU32 = AtomicU32::new(0);
-timestamp!(
-    "{=u32}",
-    FRAME_COUNTER.load(core::sync::atomic::Ordering::Relaxed)
-);
+timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
+
+const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
+const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
+const PIN_UPPER_RED: u32 = 1 << 1; // P0.01, edge e02
+const PIN_UPPER_YELLOW: u32 = 1 << 18; // P0.18, edge e08
+const PINS_ALL_LEDS: u32 = PIN_LOWER_RED | PIN_LOWER_YELLOW | PIN_UPPER_RED | PIN_UPPER_YELLOW;
+
+static mut PWM_TICKS: u32 = 0;
+
+static mut FRAME: [u32; 4] = [0, 0, 0, 0];
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
-pub struct Leds {
-    lower_red: P0_02<Output<PushPull>>,
-    lower_yellow: P0_20<Output<PushPull>>,
-    upper_red: P0_01<Output<PushPull>>,
-    upper_yellow: P0_18<Output<PushPull>>,
+
+// The Cortex-M0 does not have the `LDREX` and `STREX` instructions needed for
+// `AtomicU32`. The tick counter is only ever written and read inside the ISR
+// and `defmt`. The Cortex-M0 is a 32-bit machine, so reads and writes to 32-bit
+// integers are atomic. As long as that holds, this usage is acceptable, and we
+// might as well go the `unsafe {}` route for the tick counter.
+//
+// In fact, almost everything we do is considered `unsafe {}` by Rust: direct
+// register writes, shared mutable state. Rightly so, but this code is simple
+// enough that we can work this way.
+
+#[interrupt]
+fn TIMER1() {
+    unsafe {
+        (*TIMER1::ptr()).events_compare[0].reset();
+
+        // The Cortex-M0 uses two output registers `OUTSET` and `OUTCLR` to
+        // avoid the race condition that single register's read-modify-write
+        // cycle would pose.
+
+        let mut bits_to_clear: u32 = 0x00;
+        let mut bits_to_set: u32 = 0x00;
+
+        PWM_TICKS = (PWM_TICKS + 1) % 16;
+
+        set_led_bit(
+            PIN_LOWER_RED,
+            FRAME[0],
+            PWM_TICKS,
+            &mut bits_to_clear,
+            &mut bits_to_set,
+        );
+        set_led_bit(
+            PIN_LOWER_YELLOW,
+            FRAME[1],
+            PWM_TICKS,
+            &mut bits_to_clear,
+            &mut bits_to_set,
+        );
+        set_led_bit(
+            PIN_UPPER_RED,
+            FRAME[2],
+            PWM_TICKS,
+            &mut bits_to_clear,
+            &mut bits_to_set,
+        );
+        set_led_bit(
+            PIN_UPPER_YELLOW,
+            FRAME[3],
+            PWM_TICKS,
+            &mut bits_to_clear,
+            &mut bits_to_set,
+        );
+
+        let gpio = &*GPIO::ptr();
+        gpio.outclr.write(|w| w.bits(bits_to_clear));
+        gpio.outset.write(|w| w.bits(bits_to_set));
+    }
+}
+
+fn set_led_bit(
+    pin: u32,
+    frame_value: u32,
+    pwm_tick: u32,
+    bits_to_clear: &mut u32,
+    bits_to_set: &mut u32,
+) {
+    // Note that the LEDS are wired active-low.
+
+    if frame_value > pwm_tick {
+        *bits_to_clear |= pin;
+    } else {
+        *bits_to_set |= pin;
+    }
 }
 
 #[entry]
@@ -45,16 +115,24 @@ fn main() -> ! {
     info!("board is starting up");
     let board = Board::take().expect("unable to connect to board");
 
-    info!("setting up timers");
-    let mut motion_sensor_delay_source: Timer<TIMER0, OneShot> = Timer::new(board.TIMER0);
-    let mut scheduling_timer: Timer<TIMER1, OneShot> = Timer::new(board.TIMER1); // XXX will use Periodc once we build the scheduler
+    unsafe {
+        let gpio = &*GPIO::ptr();
+        gpio.dirset.write(|w| w.bits(PINS_ALL_LEDS));
+        gpio.outset.write(|w| w.bits(PINS_ALL_LEDS)); // all off (active-low)
+    }
+
+    // `TIMER0` is set up as one-shot timer so it can act as a spinlock delay
+    // source for the motion sensor. Because it is configured as one-shot timer,
+    // it does not trigger `WFI` or wake up `main()`.
+
+    let mut motion_sensor_delay_source: Timer<TIMER0, OneShot> = Timer::one_shot(board.TIMER0);
 
     // There is a timing issue between the board powering up and setting up the
     // board's I²C bus. Empirical testing shows that adding a sleep here makes
     // the board initialise reliably.
 
     info!("allowing peripherals to settle after boot");
-    scheduling_timer.delay_ms(100);
+    motion_sensor_delay_source.delay_ms(100);
 
     // The Micro:bit V1.3 and older use an MMA8652 instead of the LSM303AGR. The
     // LSM303AGR was introduced with hardware revision 1.5. The hardware
@@ -69,8 +147,10 @@ fn main() -> ! {
     // See also https://tech.microbit.org/hardware/ Click on the ovals with
     // revision number to get the details of that specific hardware version of
     // the board.
+    //
+    // NRF names I²C Two Wire Interface (TWI).
 
-    info!("setting up motion sensor");
+    info!("connecting to motion sensor via I²C");
     let i2c = Twi::new(board.TWI0, board.i2c.into(), K100);
     let mut sensor: Sensor = Lsm303agr::new_with_i2c(i2c);
     let id = sensor
@@ -91,24 +171,54 @@ fn main() -> ! {
         .expect("unable to read sensor")
         .xyz_mg();
 
-    let mut leds: Leds = Leds {
-        lower_red: board.edge.e01.into_push_pull_output(High),
-        lower_yellow: board.edge.e12.into_push_pull_output(High),
-        upper_red: board.edge.e02.into_push_pull_output(High),
-        upper_yellow: board.edge.e08.into_push_pull_output(High),
+    const TICK_PRESCALER: u32 = 2083;
+    info!("starting tick timer at ~{} Hz", 1_000_000 / TICK_PRESCALER);
+    let mut tick_timer: Timer<TIMER1, Periodic> = Timer::periodic(board.TIMER1);
+    tick_timer.enable_interrupt();
+    tick_timer.start(TICK_PRESCALER);
+    unsafe {
+        cortex_m::peripheral::NVIC::unmask(Interrupt::TIMER1);
     };
 
     info!("entering main loop");
     loop {
-        let reading = sensor
-            .acceleration()
-            .expect("unable to sample sensor")
-            .xyz_mg();
+        wfi();
 
-        let delta_x = (reading.0 - previous_reading.0).abs();
-        let delta_y = (reading.1 - previous_reading.1).abs();
-        let delta_z = (reading.2 - previous_reading.2).abs();
+        // We let the motion sensor data stream pace the frame advancement.
+        // Every time the interrupt wakes us up we check for any new data on the
+        // motion sensor, knowing that comes in at 100Hz. This way, we advance
+        // the frame 100 times per second and don't have to synchronise with the
+        // ISR writing out the LED values.
+        //
+        // This lack of synchronisation does have two unfortunate edge cases:
+        // - Writing the four frame values is not atomic, so LEDS might not show
+        //   values from the same frame. For a candle flicker that is not a big
+        //   deal, but for more sensitive control loops (motor control, for
+        //   example), this is something to be aware of.
+        // - The LED brightness might change mid-PWM cycle since we do not sync
+        //   on PWM cycle boundaries. Again, not a big deal for this use-case,
+        //   but more sensitive ones would need a solution.
 
-        let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
+        if sensor
+            .accel_status()
+            .expect("unable to determine sensor status")
+            .xyz_new_data()
+        {
+            let reading = sensor
+                .acceleration()
+                .expect("unable to sample sensor")
+                .xyz_mg();
+
+            let delta_x = (reading.0 - previous_reading.0).abs();
+            let delta_y = (reading.1 - previous_reading.1).abs();
+            let delta_z = (reading.2 - previous_reading.2).abs();
+            previous_reading = reading;
+
+            let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
+
+            unsafe {
+                FRAME = [4, 8, 12, 15];
+            }
+        }
     }
 }
