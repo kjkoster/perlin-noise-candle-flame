@@ -21,6 +21,18 @@ use microbit::{
 };
 use panic_probe as _;
 
+// The pattern is not actually in the source code, because we'd like to have the
+// option to compile different patterns into the code.
+//
+// To generate the sawtooth pattern, which is useful for testing, run:
+//
+// ```sh
+// python gen_sawtooth.py
+// ```
+
+mod pattern;
+use pattern::PATTERN;
+
 timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
 
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
@@ -184,6 +196,15 @@ fn main() -> ! {
         cortex_m::peripheral::NVIC::unmask(Interrupt::TIMER1);
     };
 
+    let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
+    info!(
+        "using a pattern of {} frames, ~{}.{} seconds to repeat",
+        PATTERN.len(),
+        secs_x10 / 10,
+        secs_x10 % 10,
+    );
+    let mut pattern_index: usize = 0;
+
     info!("entering main loop");
     loop {
         wfi();
@@ -220,8 +241,9 @@ fn main() -> ! {
 
             let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
 
+            pattern_index = (pattern_index + 1) % PATTERN.len();
             unsafe {
-                FRAME = [4, 8, 12, 15];
+                FRAME = PATTERN[pattern_index];
             }
         }
     }
