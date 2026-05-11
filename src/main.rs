@@ -4,6 +4,7 @@
 use cortex_m::asm::wfi;
 use cortex_m_rt::entry;
 use defmt::{info, timestamp};
+timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
 use defmt_rtt as _;
 use embedded_hal::delay::DelayNs;
 use lsm303agr::{
@@ -33,7 +34,21 @@ use panic_probe as _;
 mod pattern;
 use pattern::PATTERN;
 
-timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
+// We want to be able to modulate the brightness of the flame effect based on
+// the values read from the motion sensor. To be able to do that we need a
+// decent dynamic range on the pattern values for intermediate calculations. The
+// 16 values of the PWM cycle does not give us that, so we calculate in the
+// +-43000 range and then map that onto the 16 values of the PWM cycle.
+
+fn map_brightness(raw: i32, floor: i32, ceiling: i32) -> u32 {
+    ((raw - floor) * 16 / (ceiling - floor)).clamp(0, 15) as u32
+}
+
+// Per-LED Perlin output range, order: `lower_red`, `lower_yellow`, `upper_red`,
+// `upper_yellow`.
+
+const LED_FLOOR: [i32; 4] = [-43000, -10000, 5000, 20000];
+const LED_CEIL: [i32; 4] = [10000, 30000, 40000, 43000];
 
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
 const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
@@ -42,16 +57,15 @@ const PIN_UPPER_YELLOW: u32 = 1 << 18; // P0.18, edge e08
 const PINS_ALL_LEDS: u32 = PIN_LOWER_RED | PIN_LOWER_YELLOW | PIN_UPPER_RED | PIN_UPPER_YELLOW;
 
 static mut PWM_TICKS: u32 = 0;
-
 static mut FRAME: [u32; 4] = [0, 0, 0, 0];
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
 
 // The Cortex-M0 does not have the `LDREX` and `STREX` instructions needed for
-// `AtomicU32`. The tick counter is only ever written and read inside the ISR
-// and `defmt`. The Cortex-M0 is a 32-bit machine, so reads and writes to 32-bit
-// integers are atomic. As long as that holds, this usage is acceptable, and we
-// might as well go the `unsafe {}` route for the tick counter.
+// `AtomicU32`. The tick counter is only ever written and read inside the ISR.
+// The Cortex-M0 is a 32-bit machine, so reads and writes to 32-bit integers are
+// atomic. As long as that holds, this usage is acceptable, and we might as well
+// go the `unsafe {}` route for the tick counter.
 //
 // In fact, almost everything we do is considered `unsafe {}` by Rust: direct
 // register writes, shared mutable state. Rightly so, but this code is simple
@@ -239,11 +253,17 @@ fn main() -> ! {
             let delta_z = (reading.2 - previous_reading.2).abs();
             previous_reading = reading;
 
-            let motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
+            let _motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
 
             pattern_index = (pattern_index + 1) % PATTERN.len();
+            let frame = PATTERN[pattern_index];
             unsafe {
-                FRAME = PATTERN[pattern_index];
+                FRAME = [
+                    map_brightness(frame[0], LED_FLOOR[0], LED_CEIL[0]),
+                    map_brightness(frame[1], LED_FLOOR[1], LED_CEIL[1]),
+                    map_brightness(frame[2], LED_FLOOR[2], LED_CEIL[2]),
+                    map_brightness(frame[3], LED_FLOOR[3], LED_CEIL[3]),
+                ];
             }
         }
     }
