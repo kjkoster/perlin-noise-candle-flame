@@ -80,8 +80,8 @@ fn TIMER1() {
         // avoid the race condition that single register's read-modify-write
         // cycle would pose.
 
-        let mut bits_to_clear: u32 = 0x00;
-        let mut bits_to_set: u32 = 0x00;
+        let mut bits_to_clear: u32 = 0x0000_0000;
+        let mut bits_to_set: u32 = 0x0000_0000;
 
         PWM_TICKS = (PWM_TICKS + 1) % 16;
 
@@ -155,10 +155,12 @@ fn main() -> ! {
 
     // There is a timing issue between the board powering up and setting up the
     // board's I²C bus. Empirical testing shows that adding a sleep here makes
-    // the board initialise reliably.
+    // the board initialise reliably. This delay is only strictly necessary when
+    // the board is being powered up. Restarts under power could theoretically
+    // do without this delay.
 
-    info!("allowing peripherals to settle after boot");
-    motion_sensor_delay_source.delay_ms(100);
+    info!("allow I²C peripherals to settle after power up");
+    motion_sensor_delay_source.delay_ms(50);
 
     // The Micro:bit V1.3 and older use an MMA8652 instead of the LSM303AGR. The
     // LSM303AGR was introduced with hardware revision 1.5. The hardware
