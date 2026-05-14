@@ -34,35 +34,32 @@ use panic_probe as _;
 mod pattern;
 use pattern::PATTERN;
 
-// We want to be able to modulate the brightness of the flame effect based on
-// the values read from the motion sensor. To be able to do that we need a
-// decent dynamic range on the pattern values for intermediate calculations. The
-// 16 values of the PWM cycle does not give us that, so we calculate in the
-// +-43000 range (using `i64`) and then map that onto the 16 values of the PWM
-// cycle.
-
-fn map_brightness(raw: i32, amplitude_scale: u32, floor: i32, ceiling: i32) -> u32 {
-    let scaled: i64 = (raw as i64 * amplitude_scale as i64) >> 8;
-    ((scaled - floor as i64) * 16 / (ceiling - floor) as i64).clamp(0, 15) as u32
-}
-
-// Per-LED Perlin output range, order: `lower_red`, `lower_yellow`, `upper_red`,
-// `upper_yellow`.
-
-const LED_FLOOR: [i32; 4] = [-43000, -10000, 5000, 20000];
-const LED_CEIL: [i32; 4] = [10000, 30000, 40000, 43000];
-
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
 const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
 const PIN_UPPER_RED: u32 = 1 << 1; // P0.01, edge e02
 const PIN_UPPER_YELLOW: u32 = 1 << 18; // P0.18, edge e08
-const PINS_ALL_LEDS: u32 = PIN_LOWER_RED | PIN_LOWER_YELLOW | PIN_UPPER_RED | PIN_UPPER_YELLOW;
+const ALL_LEDS: [u32; 4] = [
+    PIN_LOWER_RED,
+    PIN_LOWER_YELLOW,
+    PIN_UPPER_RED,
+    PIN_UPPER_YELLOW,
+];
+const PINS_ALL_LEDS: u32 = {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < ALL_LEDS.len() {
+        mask |= ALL_LEDS[i];
+        i += 1;
+    }
+    mask
+};
 
 static mut PWM_TICKS: u32 = 0;
-static mut FRAME: [u32; 4] = [0, 0, 0, 0];
+static mut FRAME: [u32; ALL_LEDS.len()] = [0, 0, 0, 0];
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
 
+#[derive(Clone, Copy)]
 struct Q16_16(u32);
 impl Q16_16 {
     fn new(index: u16, fraction: u16) -> Self {
@@ -79,6 +76,80 @@ impl Q16_16 {
 
     fn wrapping_add(self, rhs: u32) -> Self {
         Self(self.0.wrapping_add(rhs))
+    }
+}
+
+// For the pattern index, we need two things: the natural passage of time and
+// the motion. We represent motion by speeding up time based on the energy of
+// the motion. When there is a lot of motion energy, we travel along the pattern
+// faster than when there is no motion at all.
+//
+// `t` is Q16.16: the upper 16 bits index into the pattern. The lower 16 bits
+// accumulate fractional frame advances from motion_energy, carrying into the
+// index when they overflow.
+//
+// `motion_energy` is the motion energy accumulator.
+
+struct Flame {
+    t: Q16_16,
+    motion_energy: u32,
+}
+impl Flame {
+    const MOTION_GAIN: u32 = 10;
+    const MOTION_DECAY: u32 = 253;
+    const AMPLITUDE_DIVISOR: i64 = 400;
+
+    const LED_FLOOR: [i32; 4] = [-43000, -10000, 5000, 20000];
+    const LED_CEIL: [i32; 4] = [10000, 30000, 40000, 43000];
+
+    fn new() -> Self {
+        const TAU_FRAMES: u32 = 256 / (256 - Flame::MOTION_DECAY);
+        const E_SS_100MG: u32 =
+            100 * Flame::MOTION_GAIN * Flame::MOTION_DECAY / (256 - Flame::MOTION_DECAY);
+        info!(
+            "flame parameters: motion: gain={}, decay={}/256, τ≈{} frames ({} ms), E_ss(100 mg)≈{}, amplitude scale(100 mg)≈{}",
+            Flame::MOTION_GAIN,
+            Flame::MOTION_DECAY,
+            TAU_FRAMES,
+            TAU_FRAMES * 10,
+            E_SS_100MG,
+            256 + E_SS_100MG / Flame::AMPLITUDE_DIVISOR as u32,
+        );
+        Self {
+            t: Q16_16::new(0, 0),
+            motion_energy: 0,
+        }
+    }
+
+    fn add_impulse(&mut self, impulse: u32) {
+        self.motion_energy = self
+            .motion_energy
+            .saturating_add(impulse.saturating_mul(Flame::MOTION_GAIN))
+            .saturating_mul(Flame::MOTION_DECAY)
+            >> 8;
+
+        self.t = self.t.wrapping_add_whole(1);
+        self.t = self.t.wrapping_add(self.motion_energy);
+    }
+
+    fn frame_time(&self) -> usize {
+        self.t.floor()
+    }
+
+    // We want to be able to modulate the brightness of the flame effect based on
+    // the values read from the motion sensor. To be able to do that we need a
+    // decent dynamic range on the pattern values for intermediate calculations. The
+    // 16 values of the PWM cycle does not give us that, so we calculate in the
+    // +-43000 range (using `i64`) and then map that onto the 16 values of the PWM
+    // cycle.
+
+    fn brightness(&self, led_index: usize, raw: i32) -> u32 {
+        let amplitude_scale: i64 = 256 + self.motion_energy as i64 / Flame::AMPLITUDE_DIVISOR;
+        let scaled: i64 = (raw as i64 * amplitude_scale) >> 8;
+        let floor: i64 = Flame::LED_FLOOR[led_index] as i64;
+        let ceiling: i64 = Flame::LED_CEIL[led_index] as i64;
+
+        ((scaled - floor) * 16 / (ceiling - floor)).clamp(0, 15) as u32
     }
 }
 
@@ -105,55 +176,18 @@ fn TIMER1() {
         let mut bits_to_set: u32 = 0x0000_0000;
 
         PWM_TICKS = (PWM_TICKS + 1) % 16;
-
-        set_led_bit(
-            PIN_LOWER_RED,
-            FRAME[0],
-            PWM_TICKS,
-            &mut bits_to_clear,
-            &mut bits_to_set,
-        );
-        set_led_bit(
-            PIN_LOWER_YELLOW,
-            FRAME[1],
-            PWM_TICKS,
-            &mut bits_to_clear,
-            &mut bits_to_set,
-        );
-        set_led_bit(
-            PIN_UPPER_RED,
-            FRAME[2],
-            PWM_TICKS,
-            &mut bits_to_clear,
-            &mut bits_to_set,
-        );
-        set_led_bit(
-            PIN_UPPER_YELLOW,
-            FRAME[3],
-            PWM_TICKS,
-            &mut bits_to_clear,
-            &mut bits_to_set,
-        );
+        for (i, &pin) in ALL_LEDS.iter().enumerate() {
+            // Note that the LEDS are wired active-low.
+            if FRAME[i] > PWM_TICKS {
+                bits_to_clear |= pin;
+            } else {
+                bits_to_set |= pin;
+            }
+        }
 
         let gpio = &*GPIO::ptr();
         gpio.outclr.write(|w| w.bits(bits_to_clear));
         gpio.outset.write(|w| w.bits(bits_to_set));
-    }
-}
-
-fn set_led_bit(
-    pin: u32,
-    frame_value: u32,
-    pwm_tick: u32,
-    bits_to_clear: &mut u32,
-    bits_to_set: &mut u32,
-) {
-    // Note that the LEDS are wired active-low.
-
-    if frame_value > pwm_tick {
-        *bits_to_clear |= pin;
-    } else {
-        *bits_to_set |= pin;
     }
 }
 
@@ -215,6 +249,7 @@ fn main() -> ! {
         .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
         .expect("unable to set mode and output data rate");
 
+    let mut flame: Flame = Flame::new();
     let mut previous_reading = (0_i32, 0_i32, 0_i32);
 
     let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
@@ -223,32 +258,6 @@ fn main() -> ! {
         PATTERN.len(),
         secs_x10 / 10,
         secs_x10 % 10,
-    );
-
-    // For the pattern index, we need two things: the natural passage of time
-    // and the motion. We represent motion by speeding up time based on the
-    // energy of the motion. When there is a lot of motion energy, we travel
-    // along the pattern faster than when there is no motion at all.
-    //
-    // `t` is Q16.16: the upper 16 bits index into the pattern. The lower 16
-    // bits accumulate fractional frame advances from motion_energy, carrying
-    // into the index when they overflow.
-
-    let mut t: Q16_16 = Q16_16::new(0, 0);
-    let mut motion_energy: u32 = 0;
-    const MOTION_GAIN: u32 = 10;
-    const MOTION_DECAY: u32 = 253;
-    const AMPLITUDE_DIVISOR: u32 = 400;
-    const TAU_FRAMES: u32 = 256 / (256 - MOTION_DECAY);
-    const E_SS_100MG: u32 = 100 * MOTION_GAIN * MOTION_DECAY / (256 - MOTION_DECAY);
-    info!(
-        "motion: gain={}, decay={}/256, τ≈{} frames ({} ms), E_ss(100 mg)≈{}, amplitude scale(100 mg)≈{}",
-        MOTION_GAIN,
-        MOTION_DECAY,
-        TAU_FRAMES,
-        TAU_FRAMES * 10,
-        E_SS_100MG,
-        256 + E_SS_100MG / AMPLITUDE_DIVISOR,
     );
 
     const TICK_PRESCALER: u32 = 625;
@@ -297,23 +306,11 @@ fn main() -> ! {
                     previous_reading = reading;
 
                     let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
-                    motion_energy = motion_energy
-                        .saturating_add(delta * MOTION_GAIN)
-                        .saturating_mul(MOTION_DECAY)
-                        >> 8;
-                    let amplitude_scale = 256 + motion_energy / AMPLITUDE_DIVISOR;
+                    flame.add_impulse(delta);
 
-                    t = t.wrapping_add_whole(1);
-                    t = t.wrapping_add(motion_energy);
-
-                    let frame = PATTERN[t.floor() % PATTERN.len()];
+                    let frame = PATTERN[flame.frame_time() % PATTERN.len()];
                     unsafe {
-                        FRAME = [
-                            map_brightness(frame[0], amplitude_scale, LED_FLOOR[0], LED_CEIL[0]),
-                            map_brightness(frame[1], amplitude_scale, LED_FLOOR[1], LED_CEIL[1]),
-                            map_brightness(frame[2], amplitude_scale, LED_FLOOR[2], LED_CEIL[2]),
-                            map_brightness(frame[3], amplitude_scale, LED_FLOOR[3], LED_CEIL[3]),
-                        ];
+                        FRAME = core::array::from_fn(|i| flame.brightness(i, frame[i]));
                     }
                 } else {
                     warn!("acceleration read failed");
