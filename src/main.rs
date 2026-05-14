@@ -37,11 +37,15 @@ use pattern::PATTERN;
 
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
 const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
+const PIN_MIDDLE_RED: u32 = 1 << 3; // P0.03, edge e00
+const PIN_MIDDLE_YELLOW: u32 = 1 << 16; // P0.16, edge e16
 const PIN_UPPER_RED: u32 = 1 << 1; // P0.01, edge e02
 const PIN_UPPER_YELLOW: u32 = 1 << 18; // P0.18, edge e08
-const ALL_LEDS: [u32; 4] = [
+const ALL_LEDS: [u32; 6] = [
     PIN_LOWER_RED,
     PIN_LOWER_YELLOW,
+    PIN_MIDDLE_RED,
+    PIN_MIDDLE_YELLOW,
     PIN_UPPER_RED,
     PIN_UPPER_YELLOW,
 ];
@@ -56,7 +60,7 @@ const PINS_ALL_LEDS: u32 = {
 };
 
 static mut PWM_TICKS: u32 = 0;
-static mut FRAME: [u32; ALL_LEDS.len()] = [0, 0, 0, 0];
+static mut FRAME: [u32; ALL_LEDS.len()] = [0; ALL_LEDS.len()];
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
 
@@ -100,8 +104,8 @@ impl Flame {
     const MOTION_DECAY: u32 = 253;
     const AMPLITUDE_DIVISOR: i64 = 400;
 
-    const LED_FLOOR: [i32; 4] = [-43000, -10000, 5000, 20000];
-    const LED_CEIL: [i32; 4] = [10000, 30000, 40000, 43000];
+    const LED_FLOOR: [i32; ALL_LEDS.len()] = [-43000, -10000, -5000, 0, 5000, 20000];
+    const LED_CEIL: [i32; ALL_LEDS.len()] = [10000, 30000, 33000, 37000, 40000, 43000];
 
     fn new(seed: u16) -> Self {
         const TAU_FRAMES: u32 = 256 / (256 - Flame::MOTION_DECAY);
@@ -251,8 +255,8 @@ fn main() -> ! {
         .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
         .expect("unable to set mode and output data rate");
 
-    let mut flame: Flame = Flame::new(Rng::new(board.RNG).random_u16());
-    let mut previous_reading = (0_i32, 0_i32, 0_i32);
+    let mut flame = Flame::new(Rng::new(board.RNG).random_u16());
+    let mut previous_reading = (0, 0, 0);
 
     let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
     info!(
@@ -273,7 +277,7 @@ fn main() -> ! {
     tick_timer.start(TICK_PRESCALER);
     unsafe {
         cortex_m::peripheral::NVIC::unmask(Interrupt::TIMER1);
-    };
+    }
 
     info!("entering main loop");
     loop {
@@ -286,7 +290,7 @@ fn main() -> ! {
         // ISR writing out the LED values.
         //
         // This lack of synchronisation does have two unfortunate edge cases:
-        // - Writing the four frame values is not atomic, so LEDS might not show
+        // - Writing the six frame values is not atomic, so LEDS might not show
         //   values from the same frame. For a candle flicker that is not a big
         //   deal, but for more sensitive control loops (motor control, for
         //   example), this is something to be aware of.
