@@ -3,7 +3,7 @@
 
 use cortex_m::asm::wfi;
 use cortex_m_rt::entry;
-use defmt::{info, timestamp};
+use defmt::{info, timestamp, warn};
 timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
 use defmt_rtt as _;
 use embedded_hal::delay::DelayNs;
@@ -18,7 +18,7 @@ use microbit::{
         timer::{OneShot, Periodic},
         twi::Twi,
     },
-    pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K100},
+    pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K400},
 };
 use panic_probe as _;
 
@@ -176,8 +176,8 @@ fn main() -> ! {
     //
     // NRF names I²C Two Wire Interface (TWI).
 
-    info!("connecting to motion sensor via I²C");
-    let i2c = Twi::new(board.TWI0, board.i2c.into(), K100);
+    info!("connecting to motion sensor via I²C at 400 kHz");
+    let i2c = Twi::new(board.TWI0, board.i2c.into(), K400);
     let mut sensor: Sensor = Lsm303agr::new_with_i2c(i2c);
     let id = sensor
         .accelerometer_id()
@@ -192,10 +192,7 @@ fn main() -> ! {
         .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
         .expect("unable to set mode and output data rate");
 
-    let mut previous_reading = sensor
-        .acceleration()
-        .expect("unable to read sensor")
-        .xyz_mg();
+    let mut previous_reading = (0_i32, 0_i32, 0_i32);
 
     const TICK_PRESCALER: u32 = 625;
     info!(
@@ -237,34 +234,38 @@ fn main() -> ! {
         // - The LED brightness might change mid-PWM cycle since we do not sync
         //   on PWM cycle boundaries. Again, not a big deal for this use-case,
         //   but more sensitive ones would need a solution.
+        //
+        // There is a tiny chance that the ISR fires in the middle of an I²C
+        // transfer and causes it to glitch. We skip over those.
 
-        if sensor
-            .accel_status()
-            .expect("unable to determine sensor status")
-            .xyz_new_data()
-        {
-            let reading = sensor
-                .acceleration()
-                .expect("unable to sample sensor")
-                .xyz_mg();
+        if let Ok(status) = sensor.accel_status() {
+            if status.xyz_new_data() {
+                if let Ok(acc) = sensor.acceleration() {
+                    let reading = acc.xyz_mg();
 
-            let delta_x = (reading.0 - previous_reading.0).abs();
-            let delta_y = (reading.1 - previous_reading.1).abs();
-            let delta_z = (reading.2 - previous_reading.2).abs();
-            previous_reading = reading;
+                    let delta_x = (reading.0 - previous_reading.0).abs();
+                    let delta_y = (reading.1 - previous_reading.1).abs();
+                    let delta_z = (reading.2 - previous_reading.2).abs();
+                    previous_reading = reading;
 
-            let _motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
+                    let _motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
 
-            pattern_index = (pattern_index + 1) % PATTERN.len();
-            let frame = PATTERN[pattern_index];
-            unsafe {
-                FRAME = [
-                    map_brightness(frame[0], LED_FLOOR[0], LED_CEIL[0]),
-                    map_brightness(frame[1], LED_FLOOR[1], LED_CEIL[1]),
-                    map_brightness(frame[2], LED_FLOOR[2], LED_CEIL[2]),
-                    map_brightness(frame[3], LED_FLOOR[3], LED_CEIL[3]),
-                ];
+                    pattern_index = (pattern_index + 1) % PATTERN.len();
+                    let frame = PATTERN[pattern_index];
+                    unsafe {
+                        FRAME = [
+                            map_brightness(frame[0], LED_FLOOR[0], LED_CEIL[0]),
+                            map_brightness(frame[1], LED_FLOOR[1], LED_CEIL[1]),
+                            map_brightness(frame[2], LED_FLOOR[2], LED_CEIL[2]),
+                            map_brightness(frame[3], LED_FLOOR[3], LED_CEIL[3]),
+                        ];
+                    }
+                } else {
+                    warn!("acceleration read failed");
+                }
             }
+        } else {
+            warn!("accel_status read failed");
         }
     }
 }
