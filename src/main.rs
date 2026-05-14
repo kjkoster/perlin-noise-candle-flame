@@ -20,6 +20,7 @@ use microbit::{
     },
     pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K400},
 };
+use nrf_hal_common::Rng;
 use panic_probe as _;
 
 // The pattern is not actually in the source code, because we'd like to have the
@@ -102,12 +103,13 @@ impl Flame {
     const LED_FLOOR: [i32; 4] = [-43000, -10000, 5000, 20000];
     const LED_CEIL: [i32; 4] = [10000, 30000, 40000, 43000];
 
-    fn new() -> Self {
+    fn new(seed: u16) -> Self {
         const TAU_FRAMES: u32 = 256 / (256 - Flame::MOTION_DECAY);
         const E_SS_100MG: u32 =
             100 * Flame::MOTION_GAIN * Flame::MOTION_DECAY / (256 - Flame::MOTION_DECAY);
         info!(
-            "flame parameters: motion: gain={}, decay={}/256, τ≈{} frames ({} ms), E_ss(100 mg)≈{}, amplitude scale(100 mg)≈{}",
+            "flame parameters: seed: {}, motion: gain={}, decay={}/256, τ≈{} frames ({} ms), E_ss(100 mg)≈{}, amplitude scale(100 mg)≈{}",
+            seed,
             Flame::MOTION_GAIN,
             Flame::MOTION_DECAY,
             TAU_FRAMES,
@@ -116,7 +118,7 @@ impl Flame {
             256 + E_SS_100MG / Flame::AMPLITUDE_DIVISOR as u32,
         );
         Self {
-            t: Q16_16::new(0, 0),
+            t: Q16_16::new(seed, 0),
             motion_energy: 0,
         }
     }
@@ -249,7 +251,7 @@ fn main() -> ! {
         .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
         .expect("unable to set mode and output data rate");
 
-    let mut flame: Flame = Flame::new();
+    let mut flame: Flame = Flame::new(Rng::new(board.RNG).random_u16());
     let mut previous_reading = (0_i32, 0_i32, 0_i32);
 
     let secs_x10 = (PATTERN.len() * 10 / 100) as u32;

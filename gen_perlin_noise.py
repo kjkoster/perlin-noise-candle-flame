@@ -6,6 +6,7 @@ The 'noise' library implements the Ken Perlin improved-noise algorithm.
 `repeatx=T_CELLS` makes the t axis periodic with period `T_CELLS`.
 """
 
+import random
 from noise import pnoise2
 
 # ── Pattern shape ─────────────────────────────────────────────────────────────
@@ -14,7 +15,7 @@ T_CELLS = 512
 MAX_PATTERN_LEN = 13056
 PATTERN_LEN = (MAX_PATTERN_LEN // T_CELLS) * T_CELLS
 
-SEED = 1  # maps to pnoise2's base parameter (0–255)
+SEED = random.randrange(256)  # maps to pnoise2's base parameter (0–255)
 
 # ── LED vertical positions (v coordinates) ────────────────────────────────────
 
