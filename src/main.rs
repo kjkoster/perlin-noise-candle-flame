@@ -38,10 +38,12 @@ use pattern::PATTERN;
 // the values read from the motion sensor. To be able to do that we need a
 // decent dynamic range on the pattern values for intermediate calculations. The
 // 16 values of the PWM cycle does not give us that, so we calculate in the
-// +-43000 range and then map that onto the 16 values of the PWM cycle.
+// +-43000 range (using `i64`) and then map that onto the 16 values of the PWM
+// cycle.
 
-fn map_brightness(raw: i32, floor: i32, ceiling: i32) -> u32 {
-    ((raw - floor) * 16 / (ceiling - floor)).clamp(0, 15) as u32
+fn map_brightness(raw: i32, amplitude_scale: u32, floor: i32, ceiling: i32) -> u32 {
+    let scaled: i64 = (raw as i64 * amplitude_scale as i64) >> 8;
+    ((scaled - floor as i64) * 16 / (ceiling - floor) as i64).clamp(0, 15) as u32
 }
 
 // Per-LED Perlin output range, order: `lower_red`, `lower_yellow`, `upper_red`,
@@ -60,6 +62,25 @@ static mut PWM_TICKS: u32 = 0;
 static mut FRAME: [u32; 4] = [0, 0, 0, 0];
 
 type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
+
+struct Q16_16(u32);
+impl Q16_16 {
+    fn new(index: u16, fraction: u16) -> Self {
+        Self((index as u32) << 16 | fraction as u32)
+    }
+
+    fn floor(&self) -> usize {
+        (self.0 >> 16) as usize
+    }
+
+    fn wrapping_add_whole(self, rhs: u16) -> Self {
+        Self(self.0.wrapping_add((rhs as u32) << 16))
+    }
+
+    fn wrapping_add(self, rhs: u32) -> Self {
+        Self(self.0.wrapping_add(rhs))
+    }
+}
 
 // The Cortex-M0 does not have the `LDREX` and `STREX` instructions needed for
 // `AtomicU32`. The tick counter is only ever written and read inside the ISR.
@@ -196,6 +217,40 @@ fn main() -> ! {
 
     let mut previous_reading = (0_i32, 0_i32, 0_i32);
 
+    let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
+    info!(
+        "using a pattern of {} frames, ~{}.{} seconds to repeat",
+        PATTERN.len(),
+        secs_x10 / 10,
+        secs_x10 % 10,
+    );
+
+    // For the pattern index, we need two things: the natural passage of time
+    // and the motion. We represent motion by speeding up time based on the
+    // energy of the motion. When there is a lot of motion energy, we travel
+    // along the pattern faster than when there is no motion at all.
+    //
+    // `t` is Q16.16: the upper 16 bits index into the pattern. The lower 16
+    // bits accumulate fractional frame advances from motion_energy, carrying
+    // into the index when they overflow.
+
+    let mut t: Q16_16 = Q16_16::new(0, 0);
+    let mut motion_energy: u32 = 0;
+    const MOTION_GAIN: u32 = 10;
+    const MOTION_DECAY: u32 = 253;
+    const AMPLITUDE_DIVISOR: u32 = 400;
+    const TAU_FRAMES: u32 = 256 / (256 - MOTION_DECAY);
+    const E_SS_100MG: u32 = 100 * MOTION_GAIN * MOTION_DECAY / (256 - MOTION_DECAY);
+    info!(
+        "motion: gain={}, decay={}/256, τ≈{} frames ({} ms), E_ss(100 mg)≈{}, amplitude scale(100 mg)≈{}",
+        MOTION_GAIN,
+        MOTION_DECAY,
+        TAU_FRAMES,
+        TAU_FRAMES * 10,
+        E_SS_100MG,
+        256 + E_SS_100MG / AMPLITUDE_DIVISOR,
+    );
+
     const TICK_PRESCALER: u32 = 625;
     info!(
         "starting tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
@@ -208,15 +263,6 @@ fn main() -> ! {
     unsafe {
         cortex_m::peripheral::NVIC::unmask(Interrupt::TIMER1);
     };
-
-    let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
-    info!(
-        "using a pattern of {} frames, ~{}.{} seconds to repeat",
-        PATTERN.len(),
-        secs_x10 / 10,
-        secs_x10 % 10,
-    );
-    let mut pattern_index: usize = 0;
 
     info!("entering main loop");
     loop {
@@ -245,21 +291,28 @@ fn main() -> ! {
                 if let Ok(acc) = sensor.acceleration() {
                     let reading = acc.xyz_mg();
 
-                    let delta_x = (reading.0 - previous_reading.0).abs();
-                    let delta_y = (reading.1 - previous_reading.1).abs();
-                    let delta_z = (reading.2 - previous_reading.2).abs();
+                    let delta_x = reading.0 - previous_reading.0;
+                    let delta_y = reading.1 - previous_reading.1;
+                    let delta_z = reading.2 - previous_reading.2;
                     previous_reading = reading;
 
-                    let _motion = delta_x > 100 || delta_y > 100 || delta_z > 100;
+                    let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
+                    motion_energy = motion_energy
+                        .saturating_add(delta * MOTION_GAIN)
+                        .saturating_mul(MOTION_DECAY)
+                        >> 8;
+                    let amplitude_scale = 256 + motion_energy / AMPLITUDE_DIVISOR;
 
-                    pattern_index = (pattern_index + 1) % PATTERN.len();
-                    let frame = PATTERN[pattern_index];
+                    t = t.wrapping_add_whole(1);
+                    t = t.wrapping_add(motion_energy);
+
+                    let frame = PATTERN[t.floor() % PATTERN.len()];
                     unsafe {
                         FRAME = [
-                            map_brightness(frame[0], LED_FLOOR[0], LED_CEIL[0]),
-                            map_brightness(frame[1], LED_FLOOR[1], LED_CEIL[1]),
-                            map_brightness(frame[2], LED_FLOOR[2], LED_CEIL[2]),
-                            map_brightness(frame[3], LED_FLOOR[3], LED_CEIL[3]),
+                            map_brightness(frame[0], amplitude_scale, LED_FLOOR[0], LED_CEIL[0]),
+                            map_brightness(frame[1], amplitude_scale, LED_FLOOR[1], LED_CEIL[1]),
+                            map_brightness(frame[2], amplitude_scale, LED_FLOOR[2], LED_CEIL[2]),
+                            map_brightness(frame[3], amplitude_scale, LED_FLOOR[3], LED_CEIL[3]),
                         ];
                     }
                 } else {

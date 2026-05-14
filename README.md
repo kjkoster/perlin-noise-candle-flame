@@ -1,9 +1,8 @@
 # Candle
 
 Candle flicker effect for the BBC micro:bit V1.5+, driven by Perlin noise and
-the onboard LSM303AGR accelerometer. Motion response is in progress — the
-accelerometer is read each frame and will quicken the flicker and brighten the
-flame once wired up.
+the onboard LSM303AGR accelerometer. Motion quickens the flicker and brightens
+the flame.
 
 ## Requirements
 
