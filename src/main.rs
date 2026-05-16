@@ -3,7 +3,7 @@
 
 use cortex_m::asm::wfi;
 use cortex_m_rt::entry;
-use defmt::{info, timestamp, warn};
+use defmt::{Debug2Format, info, timestamp, warn};
 timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
 use defmt_rtt as _;
 use embedded_hal::delay::DelayNs;
@@ -16,7 +16,6 @@ use microbit::{
     hal::{
         Timer,
         timer::{OneShot, Periodic},
-        twi::Twi,
     },
     pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K400},
 };
@@ -34,6 +33,9 @@ use panic_probe as _;
 
 mod pattern;
 use pattern::PATTERN;
+
+mod twi;
+use twi::Twi;
 
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
 const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
@@ -301,29 +303,33 @@ fn main() -> ! {
         // There is a tiny chance that the ISR fires in the middle of an I²C
         // transfer and causes it to glitch. We skip over those.
 
-        if let Ok(status) = sensor.accel_status() {
-            if status.xyz_new_data() {
-                if let Ok(acc) = sensor.acceleration() {
-                    let reading = acc.xyz_mg();
+        let status = sensor.accel_status();
+        match status {
+            Ok(status) => {
+                if status.xyz_new_data() {
+                    let acc = sensor.acceleration();
+                    match acc {
+                        Ok(acc) => {
+                            let reading = acc.xyz_mg();
 
-                    let delta_x = reading.0 - previous_reading.0;
-                    let delta_y = reading.1 - previous_reading.1;
-                    let delta_z = reading.2 - previous_reading.2;
-                    previous_reading = reading;
+                            let delta_x = reading.0 - previous_reading.0;
+                            let delta_y = reading.1 - previous_reading.1;
+                            let delta_z = reading.2 - previous_reading.2;
+                            previous_reading = reading;
 
-                    let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
-                    flame.add_impulse(delta);
+                            let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
+                            flame.add_impulse(delta);
 
-                    let frame = PATTERN[flame.frame_time() % PATTERN.len()];
-                    unsafe {
-                        FRAME = core::array::from_fn(|i| flame.brightness(i, frame[i]));
+                            let frame = PATTERN[flame.frame_time() % PATTERN.len()];
+                            unsafe {
+                                FRAME = core::array::from_fn(|i| flame.brightness(i, frame[i]));
+                            }
+                        }
+                        Err(e) => warn!("acceleration read failed: {:?}", Debug2Format(&e)),
                     }
-                } else {
-                    warn!("acceleration read failed");
                 }
             }
-        } else {
-            warn!("accel_status read failed");
+            Err(e) => warn!("accel_status read failed: {:?}", Debug2Format(&e)),
         }
     }
 }
