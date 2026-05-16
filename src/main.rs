@@ -153,7 +153,7 @@ impl Flame {
         let floor: i64 = Flame::LED_FLOOR[led_index] as i64;
         let ceiling: i64 = Flame::LED_CEIL[led_index] as i64;
 
-        ((scaled - floor) * 16 / (ceiling - floor)).clamp(0, 15) as u32
+        ((scaled - floor) * 16 / (ceiling - floor)).clamp(0, 63) as u32
     }
 }
 
@@ -250,7 +250,7 @@ fn TIMER1() {
         (*TIMER1::ptr()).events_compare[0].reset();
 
         let pwm_ticks = &mut *addr_of_mut!(*PWM_TICKS);
-        *pwm_ticks = (*pwm_ticks + 1) % 16;
+        *pwm_ticks = (*pwm_ticks + 1) % 64;
 
         let mut bits_to_clear: u32 = 0x0000_0000;
         let mut bits_to_set: u32 = 0x0000_0000;
@@ -343,11 +343,16 @@ fn main() -> ! {
     sensor_timer.enable_interrupt();
     sensor_timer.start(SENSOR_PRESCALER);
 
-    const PWM_PRESCALER: u32 = 625;
+    if cfg!(debug_assertions) {
+        warn!(
+            "debug build: PWM timing will be unreliable and cause flicker, use release builds for visual tests"
+        );
+    }
+    const PWM_PRESCALER: u32 = 200;
     info!(
         "starting PWM tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
         1_000_000 / PWM_PRESCALER,
-        1_000_000 / PWM_PRESCALER / 16,
+        1_000_000 / PWM_PRESCALER / 64,
     );
     let mut tick_timer: Timer<TIMER1, Periodic> = Timer::periodic(board.TIMER1);
     tick_timer.enable_interrupt();
