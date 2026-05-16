@@ -2,7 +2,7 @@
 #![no_main]
 
 use core::ptr::addr_of_mut;
-use cortex_m::asm::wfi;
+use cortex_m::asm::{delay, wfi};
 use cortex_m_rt::entry;
 use defmt::{Debug2Format, info, timestamp, warn};
 timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
@@ -272,6 +272,10 @@ fn TIMER1() {
 
 #[entry]
 fn main() -> ! {
+    // Give the board a few milliseconds to settle before we start configuring
+    // the devices.
+    delay(160_000);
+
     info!("board is starting up");
     let mut board = Board::take().expect("unable to connect to board");
 
