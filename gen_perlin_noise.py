@@ -13,7 +13,7 @@ from noise import pnoise2
 # ── Pattern shape ─────────────────────────────────────────────────────────────
 
 T_CELLS = 256
-MEMORY_BYTES = 208_000
+MEMORY_BYTES = 202_000
 BYTES_PER_FRAME = 6 * 4  # six i32 values
 MAX_FRAMES = MEMORY_BYTES // BYTES_PER_FRAME
 PATTERN_LEN = (MAX_FRAMES // T_CELLS) * T_CELLS

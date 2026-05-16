@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use core::ptr::addr_of_mut;
 use cortex_m::asm::wfi;
 use cortex_m_rt::entry;
 use defmt::{Debug2Format, info, timestamp, warn};
@@ -12,11 +13,10 @@ use lsm303agr::{
 };
 use microbit::{
     Board,
-    hal::{
-        Timer,
-        timer::{OneShot, Periodic},
+    hal::{Timer, timer::Periodic},
+    pac::{
+        GPIO, Interrupt, NVIC, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K400,
     },
-    pac::{GPIO, Interrupt, TIMER0, TIMER1, TWI0, interrupt, twi0::frequency::FREQUENCY_A::K400},
 };
 use nrf_hal_common::Rng;
 use panic_probe as _;
@@ -35,6 +35,28 @@ use pattern::PATTERN;
 
 mod twi;
 use twi::Twi;
+
+#[derive(Clone, Copy)]
+struct Q16_16(u32);
+impl Q16_16 {
+    fn new(index: u16, fraction: u16) -> Self {
+        Self((index as u32) << 16 | fraction as u32)
+    }
+
+    fn floor(&self) -> usize {
+        (self.0 >> 16) as usize
+    }
+
+    fn wrapping_add_whole(self, rhs: u16) -> Self {
+        Self(self.0.wrapping_add((rhs as u32) << 16))
+    }
+
+    fn wrapping_add(self, rhs: u32) -> Self {
+        Self(self.0.wrapping_add(rhs))
+    }
+}
+
+type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
 
 const PIN_LOWER_RED: u32 = 1 << 2; // P0.02, edge e01
 const PIN_LOWER_YELLOW: u32 = 1 << 20; // P0.20, edge e12
@@ -59,31 +81,6 @@ const PINS_ALL_LEDS: u32 = {
     }
     mask
 };
-
-static mut PWM_TICKS: u32 = 0;
-static mut FRAME: [u32; ALL_LEDS.len()] = [0; ALL_LEDS.len()];
-
-type Sensor = Lsm303agr<I2cInterface<Twi<TWI0>>, MagOneShot>;
-
-#[derive(Clone, Copy)]
-struct Q16_16(u32);
-impl Q16_16 {
-    fn new(index: u16, fraction: u16) -> Self {
-        Self((index as u32) << 16 | fraction as u32)
-    }
-
-    fn floor(&self) -> usize {
-        (self.0 >> 16) as usize
-    }
-
-    fn wrapping_add_whole(self, rhs: u16) -> Self {
-        Self(self.0.wrapping_add((rhs as u32) << 16))
-    }
-
-    fn wrapping_add(self, rhs: u32) -> Self {
-        Self(self.0.wrapping_add(rhs))
-    }
-}
 
 // For the pattern index, we need two things: the natural passage of time and
 // the motion. We represent motion by speeding up time based on the energy of
@@ -163,29 +160,104 @@ impl Flame {
 // The Cortex-M0 does not have the `LDREX` and `STREX` instructions needed for
 // `AtomicU32`. The tick counter is only ever written and read inside the ISR.
 // The Cortex-M0 is a 32-bit machine, so reads and writes to 32-bit integers are
-// atomic. As long as that holds, this usage is acceptable, and we might as well
+// atomic. As long as that holds this usage is acceptable, and we might as well
 // go the `unsafe {}` route for the tick counter.
 //
 // In fact, almost everything we do is considered `unsafe {}` by Rust: direct
-// register writes, shared mutable state. Rightly so, but this code is simple
-// enough that we can work this way.
+// register writes, lots of shared, mutable state. Rightly so, but this code is
+// simple enough that we can work this way.
+
+static mut SENSOR: Option<Sensor> = None;
+static mut FLAME: Option<Flame> = None;
+
+static mut FRAME: [u32; ALL_LEDS.len()] = [0; ALL_LEDS.len()];
+
+// `TIMER0`'s ISR is responsible to read the motion sensor, and to pace
+// advancing the frame pointer along the pattern based on the passage of time
+// and the values read from the motion sensor.
+//
+// Every time the interrupt fires, we check for any new data on the motion
+// sensor, knowing that comes in at 100Hz. This way, we advance the frame 100
+// times per second. We do not synchronise with the ISR writing the LED values.
+//
+// This lack of synchronisation does have two unfortunate edge cases:
+// - Writing the six frame values is not atomic, so LEDS might not show values
+//   from the same frame. To solve this (and make sure I²C transactions do not
+//   get interrupted), we run `TIMER0`'s ISR at a higher priority than the PWM
+//   one.
+// - The LED brightness might change mid-PWM cycle since we do not sync on PWM
+//   cycle boundaries. For a candle flicker that is not a big deal, but for more
+//   sensitive control loops (motor control, for example), this is something to
+//   be aware of.
+
+#[interrupt]
+fn TIMER0() {
+    static mut PREVIOUS_READING: (i32, i32, i32) = (0, 0, 0);
+
+    unsafe {
+        (*TIMER0::ptr()).events_compare[0].reset();
+
+        let Some(sensor) = (*addr_of_mut!(SENSOR)).as_mut() else {
+            // should not happen, but just in case the ISR fires prematurely...
+            return;
+        };
+        let Some(flame) = (*addr_of_mut!(FLAME)).as_mut() else {
+            // should not happen, but just in case the ISR fires prematurely...
+            return;
+        };
+
+        let status = sensor.accel_status();
+        match status {
+            Ok(status) => {
+                if status.xyz_new_data() {
+                    let acc = sensor.acceleration();
+                    match acc {
+                        Ok(acc) => {
+                            let previous_reading = &mut *addr_of_mut!(*PREVIOUS_READING);
+                            let reading = acc.xyz_mg();
+
+                            let delta_x = reading.0 - previous_reading.0;
+                            let delta_y = reading.1 - previous_reading.1;
+                            let delta_z = reading.2 - previous_reading.2;
+                            *previous_reading = reading;
+
+                            let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
+                            flame.add_impulse(delta);
+
+                            let frame = PATTERN[flame.frame_time() % PATTERN.len()];
+                            FRAME = core::array::from_fn(|i| flame.brightness(i, frame[i]));
+                        }
+                        Err(e) => warn!("acceleration read failed: {:?}", Debug2Format(&e)),
+                    }
+                }
+            }
+            Err(e) => warn!("accel_status read failed: {:?}", Debug2Format(&e)),
+        }
+    }
+}
+
+// `TIMER1`'s ISR is responsible for lighting the leds, based on the brightness
+// values in `FRAME` and the value of `PWM_TICKS`.
+//
+// The Cortex-M0 uses two output registers `OUTSET` and `OUTCLR` to avoid the
+// race condition that single register's read-modify-write cycle would pose.
 
 #[interrupt]
 fn TIMER1() {
+    static mut PWM_TICKS: u32 = 0;
+
     unsafe {
         (*TIMER1::ptr()).events_compare[0].reset();
 
-        // The Cortex-M0 uses two output registers `OUTSET` and `OUTCLR` to
-        // avoid the race condition that single register's read-modify-write
-        // cycle would pose.
+        let pwm_ticks = &mut *addr_of_mut!(*PWM_TICKS);
+        *pwm_ticks = (*pwm_ticks + 1) % 16;
 
         let mut bits_to_clear: u32 = 0x0000_0000;
         let mut bits_to_set: u32 = 0x0000_0000;
 
-        PWM_TICKS = (PWM_TICKS + 1) % 16;
         for (i, &pin) in ALL_LEDS.iter().enumerate() {
-            // Note that the LEDS are wired active-low.
-            if FRAME[i] > PWM_TICKS {
+            // The leds are wired active-low
+            if FRAME[i] > *PWM_TICKS {
                 bits_to_clear |= pin;
             } else {
                 bits_to_set |= pin;
@@ -201,19 +273,13 @@ fn TIMER1() {
 #[entry]
 fn main() -> ! {
     info!("board is starting up");
-    let board = Board::take().expect("unable to connect to board");
+    let mut board = Board::take().expect("unable to connect to board");
 
     unsafe {
         let gpio = &*GPIO::ptr();
         gpio.dirset.write(|w| w.bits(PINS_ALL_LEDS));
         gpio.outset.write(|w| w.bits(PINS_ALL_LEDS)); // all off (active-low)
     }
-
-    // `TIMER0` is set up as one-shot timer so it can act as a spinlock delay
-    // source for the motion sensor. Because it is configured as one-shot timer,
-    // it does not trigger `WFI` or wake up `main()`.
-
-    let mut motion_sensor_delay_source: Timer<TIMER0, OneShot> = Timer::one_shot(board.TIMER0);
 
     // The Micro:bit V1.3 and older use an MMA8652 instead of the LSM303AGR. The
     // LSM303AGR was introduced with hardware revision 1.5. The hardware
@@ -229,7 +295,10 @@ fn main() -> ! {
     // revision number to get the details of that specific hardware version of
     // the board.
     //
-    // NRF names I²C Two Wire Interface (TWI).
+    // `TIMER0` is set up as one-shot timer so it can act as a spinlock delay
+    // source for the motion sensor. Once the sensor has initialised it
+    // continues on its own oscillator and we repurpose the timer for the sensor
+    // interrupt.
 
     info!("connecting to motion sensor via I²C at 400 kHz");
     let i2c = Twi::new(board.TWI0, board.i2c.into(), K400);
@@ -243,12 +312,15 @@ fn main() -> ! {
         id.raw()
     );
     sensor.init().expect("unable to initialise the sensor");
-    sensor
-        .set_accel_mode_and_odr(&mut motion_sensor_delay_source, HighResolution, Hz100)
-        .expect("unable to set mode and output data rate");
+    let timer0 = {
+        let mut delay = Timer::one_shot(board.TIMER0);
+        sensor
+            .set_accel_mode_and_odr(&mut delay, HighResolution, Hz100)
+            .expect("unable to set mode and output data rate");
+        delay.free()
+    };
 
-    let mut flame = Flame::new(Rng::new(board.RNG).random_u16());
-    let mut previous_reading = (0, 0, 0);
+    let flame = Flame::new(Rng::new(board.RNG).random_u16());
 
     let secs_x10 = (PATTERN.len() * 10 / 100) as u32;
     info!(
@@ -258,68 +330,45 @@ fn main() -> ! {
         secs_x10 % 10,
     );
 
-    const TICK_PRESCALER: u32 = 625;
+    const SENSOR_PRESCALER: u32 = 10_000;
     info!(
-        "starting tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
-        1_000_000 / TICK_PRESCALER,
-        1_000_000 / TICK_PRESCALER / 16,
+        "starting sensor timer at ~{} Hz",
+        1_000_000 / SENSOR_PRESCALER,
+    );
+    let mut sensor_timer: Timer<TIMER0, Periodic> = Timer::periodic(timer0);
+    sensor_timer.enable_interrupt();
+    sensor_timer.start(SENSOR_PRESCALER);
+
+    const PWM_PRESCALER: u32 = 625;
+    info!(
+        "starting PWM tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
+        1_000_000 / PWM_PRESCALER,
+        1_000_000 / PWM_PRESCALER / 16,
     );
     let mut tick_timer: Timer<TIMER1, Periodic> = Timer::periodic(board.TIMER1);
     tick_timer.enable_interrupt();
-    tick_timer.start(TICK_PRESCALER);
+    tick_timer.start(PWM_PRESCALER);
+
+    // sleep automatically on ISR return, bypassing the main loop
+    board.SCB.set_sleeponexit();
+
     unsafe {
-        cortex_m::peripheral::NVIC::unmask(Interrupt::TIMER1);
+        SENSOR = Some(sensor);
+        FLAME = Some(flame);
+
+        board.NVIC.set_priority(Interrupt::TIMER0, 0); // higher
+        board.NVIC.set_priority(Interrupt::TIMER1, 64); // lower
+
+        NVIC::unmask(Interrupt::TIMER0);
+        NVIC::unmask(Interrupt::TIMER1);
     }
 
-    info!("entering main loop");
+    // The main function now sleeps forever, keeping the timers alive so that
+    // they can trigger the ISRs.
+
+    info!("initialisation done, sleeping for ever");
     loop {
         wfi();
-
-        // We let the motion sensor data stream pace the frame advancement.
-        // Every time the interrupt wakes us up we check for any new data on the
-        // motion sensor, knowing that comes in at 100Hz. This way, we advance
-        // the frame 100 times per second and don't have to synchronise with the
-        // ISR writing out the LED values.
-        //
-        // This lack of synchronisation does have two unfortunate edge cases:
-        // - Writing the six frame values is not atomic, so LEDS might not show
-        //   values from the same frame. For a candle flicker that is not a big
-        //   deal, but for more sensitive control loops (motor control, for
-        //   example), this is something to be aware of.
-        // - The LED brightness might change mid-PWM cycle since we do not sync
-        //   on PWM cycle boundaries. Again, not a big deal for this use-case,
-        //   but more sensitive ones would need a solution.
-        //
-        // There is a tiny chance that the ISR fires in the middle of an I²C
-        // transfer and causes it to glitch. We skip over those.
-
-        let status = sensor.accel_status();
-        match status {
-            Ok(status) => {
-                if status.xyz_new_data() {
-                    let acc = sensor.acceleration();
-                    match acc {
-                        Ok(acc) => {
-                            let reading = acc.xyz_mg();
-
-                            let delta_x = reading.0 - previous_reading.0;
-                            let delta_y = reading.1 - previous_reading.1;
-                            let delta_z = reading.2 - previous_reading.2;
-                            previous_reading = reading;
-
-                            let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
-                            flame.add_impulse(delta);
-
-                            let frame = PATTERN[flame.frame_time() % PATTERN.len()];
-                            unsafe {
-                                FRAME = core::array::from_fn(|i| flame.brightness(i, frame[i]));
-                            }
-                        }
-                        Err(e) => warn!("acceleration read failed: {:?}", Debug2Format(&e)),
-                    }
-                }
-            }
-            Err(e) => warn!("accel_status read failed: {:?}", Debug2Format(&e)),
-        }
+        info!("spurious wake-up");
     }
 }
