@@ -7,12 +7,13 @@ The 'noise' library implements the Ken Perlin improved-noise algorithm.
 """
 
 import random
+
 from noise import pnoise2
 
 # ── Pattern shape ─────────────────────────────────────────────────────────────
 
 T_CELLS = 256
-MEMORY_BYTES = 205_000
+MEMORY_BYTES = 208_000
 BYTES_PER_FRAME = 6 * 4  # six i32 values
 MAX_FRAMES = MEMORY_BYTES // BYTES_PER_FRAME
 PATTERN_LEN = (MAX_FRAMES // T_CELLS) * T_CELLS
@@ -38,10 +39,7 @@ def generate():
     for i in range(PATTERN_LEN):
         t = i * T_CELLS / PATTERN_LEN
         rows.append(
-            [
-                pnoise2(t, v, repeatx=T_CELLS, repeaty=256, base=SEED)
-                for v in V_COORDS
-            ]
+            [pnoise2(t, v, repeatx=T_CELLS, repeaty=256, base=SEED) for v in V_COORDS]
         )
     return rows
 
