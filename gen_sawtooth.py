@@ -13,7 +13,7 @@ wraps. LEDs are each offset by one sixth-period:
   upper_yellow — phase 5/6
 
 Values are raw integers in each LED's [floor, ceiling] range.
-map_brightness() in the firmware converts these to 0–63 at runtime.
+Flame::brightness() in the firmware converts these to 0–(PWM_VALUES-1) at runtime.
 """
 
 FRAMES = 256

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gen_perlin_lib.py — Perlin noise variant of the pattern generator.
+gen_perlin_noise.py — Perlin noise variant of the pattern generator.
 
 The 'noise' library implements the Ken Perlin improved-noise algorithm.
 `repeatx=T_CELLS` makes the t axis periodic with period `T_CELLS`.

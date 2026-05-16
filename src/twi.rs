@@ -92,8 +92,8 @@ where
         }
 
         // The TWIM peripheral requires the pins to be in a mode that is not
-        // exposed through the GPIO API, and might it might not make sense to
-        // expose it there.
+        // exposed through the GPIO API, and it might not make sense to expose
+        // it there.
         //
         // Until we've figured out what to do about this, let's just configure
         // the pins through the raw peripheral API. All of the following is
@@ -288,7 +288,6 @@ pub enum Error {
 
 impl i2c::Error for Error {
     fn kind(&self) -> ErrorKind {
-        // TODO
         ErrorKind::Other
     }
 }

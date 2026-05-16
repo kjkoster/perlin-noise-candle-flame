@@ -82,6 +82,8 @@ const PINS_ALL_LEDS: u32 = {
     mask
 };
 
+const PWM_VALUES: u32 = 64; // 6-bit PWM
+
 // For the pattern index, we need two things: the natural passage of time and
 // the motion. We represent motion by speeding up time based on the energy of
 // the motion. When there is a lot of motion energy, we travel along the pattern
@@ -140,20 +142,21 @@ impl Flame {
         self.t.floor()
     }
 
-    // We want to be able to modulate the brightness of the flame effect based on
-    // the values read from the motion sensor. To be able to do that we need a
-    // decent dynamic range on the pattern values for intermediate calculations. The
-    // 16 values of the PWM cycle does not give us that, so we calculate in the
-    // +-43000 range (using `i64`) and then map that onto the 16 values of the PWM
-    // cycle.
+    // We want to be able to modulate the brightness of the flame effect based
+    // on the values read from the motion sensor. To be able to do that we need
+    // a decent dynamic range on the pattern values for intermediate
+    // calculations. The narrow range of PWM output values does not give us
+    // sufficient dynamic range for intermediate calculations, so we use `i16`
+    // for pattern values and `i64` for intermediate brightness calculations,
 
     fn brightness(&self, led_index: usize, raw: i16) -> u32 {
         let amplitude_scale: i64 = 256 + self.motion_energy as i64 / Flame::AMPLITUDE_DIVISOR;
         let scaled: i64 = (raw as i64 * amplitude_scale) >> 8;
         let floor: i64 = Flame::LED_FLOOR[led_index] as i64;
         let ceiling: i64 = Flame::LED_CEIL[led_index] as i64;
+        let pwm_values = PWM_VALUES as i64;
 
-        ((scaled - floor) * 16 / (ceiling - floor)).clamp(0, 63) as u32
+        ((scaled - floor) * pwm_values / (ceiling - floor)).clamp(0, pwm_values - 1) as u32
     }
 }
 
@@ -213,13 +216,12 @@ fn TIMER0() {
                     let acc = sensor.acceleration();
                     match acc {
                         Ok(acc) => {
-                            let previous_reading = &mut *addr_of_mut!(*PREVIOUS_READING);
                             let reading = acc.xyz_mg();
 
-                            let delta_x = reading.0 - previous_reading.0;
-                            let delta_y = reading.1 - previous_reading.1;
-                            let delta_z = reading.2 - previous_reading.2;
-                            *previous_reading = reading;
+                            let delta_x = reading.0 - PREVIOUS_READING.0;
+                            let delta_y = reading.1 - PREVIOUS_READING.1;
+                            let delta_z = reading.2 - PREVIOUS_READING.2;
+                            *PREVIOUS_READING = reading;
 
                             let delta = delta_x.abs().max(delta_y.abs()).max(delta_z.abs()) as u32;
                             flame.add_impulse(delta);
@@ -249,12 +251,10 @@ fn TIMER1() {
     unsafe {
         (*TIMER1::ptr()).events_compare[0].reset();
 
-        let pwm_ticks = &mut *addr_of_mut!(*PWM_TICKS);
-        *pwm_ticks = (*pwm_ticks + 1) % 64;
+        *PWM_TICKS = (*PWM_TICKS + 1) % PWM_VALUES;
 
         let mut bits_to_clear: u32 = 0x0000_0000;
         let mut bits_to_set: u32 = 0x0000_0000;
-
         for (i, &pin) in ALL_LEDS.iter().enumerate() {
             // The leds are wired active-low
             if FRAME[i] > *PWM_TICKS {
@@ -348,11 +348,11 @@ fn main() -> ! {
             "debug build: PWM timing will be unreliable and cause flicker, use release builds for visual tests"
         );
     }
-    const PWM_PRESCALER: u32 = 200;
+    const PWM_PRESCALER: u32 = 160;
     info!(
-        "starting PWM tick timer at ~{} Hz, giving a PWM cycle time of ~{} Hz",
+        "starting PWM tick timer at ~{} Hz, giving a PWM cycle frequency of ~{} Hz",
         1_000_000 / PWM_PRESCALER,
-        1_000_000 / PWM_PRESCALER / 64,
+        1_000_000 / PWM_PRESCALER / PWM_VALUES,
     );
     let mut tick_timer: Timer<TIMER1, Periodic> = Timer::periodic(board.TIMER1);
     tick_timer.enable_interrupt();
