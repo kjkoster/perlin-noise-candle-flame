@@ -6,7 +6,6 @@ use cortex_m_rt::entry;
 use defmt::{Debug2Format, info, timestamp, warn};
 timestamp!("0"); // defmt wants a timestamp, but we have no time to stamp
 use defmt_rtt as _;
-use embedded_hal::delay::DelayNs;
 use lsm303agr::{
     AccelMode::HighResolution, AccelOutputDataRate::Hz100, Lsm303agr, interface::I2cInterface,
     mode::MagOneShot,
@@ -215,15 +214,6 @@ fn main() -> ! {
     // it does not trigger `WFI` or wake up `main()`.
 
     let mut motion_sensor_delay_source: Timer<TIMER0, OneShot> = Timer::one_shot(board.TIMER0);
-
-    // There is a timing issue between the board powering up and setting up the
-    // board's I²C bus. Empirical testing shows that adding a sleep here makes
-    // the board initialise reliably. This delay is only strictly necessary when
-    // the board is being powered up. Restarts under power could theoretically
-    // do without this delay.
-
-    info!("allow I²C peripherals to settle after power up");
-    motion_sensor_delay_source.delay_ms(50);
 
     // The Micro:bit V1.3 and older use an MMA8652 instead of the LSM303AGR. The
     // LSM303AGR was introduced with hardware revision 1.5. The hardware

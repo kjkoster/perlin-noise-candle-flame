@@ -23,6 +23,74 @@ where
     T: Instance,
 {
     pub fn new(twi: T, pins: Pins, frequency: Frequency) -> Self {
+        // Recover a locked I²C bus before enabling the TWI peripheral.
+        // If SDA is low the sensor is mid-transaction from a previous reset.
+        // Clock SCL up to 9 times until the sensor releases SDA, then send STOP.
+        unsafe {
+            let scl = pins.scl.pin();
+            let sda = pins.sda.pin();
+            let gpio = &*GPIO::ptr();
+
+            // SCL as open-drain output, SDA as input — both with pullup.
+            gpio.pin_cnf[scl as usize].write(|w| {
+                w.dir()
+                    .output()
+                    .input()
+                    .connect()
+                    .pull()
+                    .pullup()
+                    .drive()
+                    .s0d1()
+                    .sense()
+                    .disabled()
+            });
+            gpio.pin_cnf[sda as usize].write(|w| {
+                w.dir()
+                    .input()
+                    .input()
+                    .connect()
+                    .pull()
+                    .pullup()
+                    .drive()
+                    .s0d1()
+                    .sense()
+                    .disabled()
+            });
+
+            gpio.outset.write(|w| w.bits(1 << scl)); // release SCL
+
+            if gpio.in_.read().bits() & (1 << sda) == 0 {
+                for _ in 0..9 {
+                    gpio.outclr.write(|w| w.bits(1 << scl)); // SCL low
+                    cortex_m::asm::delay(160); // ~10 µs at 16 MHz
+                    gpio.outset.write(|w| w.bits(1 << scl)); // SCL high
+                    cortex_m::asm::delay(160);
+
+                    if gpio.in_.read().bits() & (1 << sda) != 0 {
+                        break; // SDA released
+                    }
+                }
+
+                // Generate STOP: SDA low→high while SCL is high.
+                gpio.pin_cnf[sda as usize].write(|w| {
+                    w.dir()
+                        .output()
+                        .input()
+                        .connect()
+                        .pull()
+                        .pullup()
+                        .drive()
+                        .s0d1()
+                        .sense()
+                        .disabled()
+                });
+                gpio.outclr.write(|w| w.bits(1 << sda)); // SDA low
+                cortex_m::asm::delay(160);
+                gpio.outset.write(|w| w.bits(1 << sda)); // SDA high → STOP
+                cortex_m::asm::delay(160);
+            }
+        }
+
         // The TWIM peripheral requires the pins to be in a mode that is not
         // exposed through the GPIO API, and might it might not make sense to
         // expose it there.
@@ -172,17 +240,22 @@ where
             // Start data reception.
             self.0.tasks_startrx.write(|w| unsafe { w.bits(1) });
 
-            for byte in &mut before.into_iter() {
+            for byte in before.iter_mut() {
                 self.0.tasks_resume.write(|w| unsafe { w.bits(1) });
                 *byte = self.recv_byte()?;
+                // PAN56 condition 2: ensure ≥2× TWI clock period (~5 µs at 400 kHz)
+                // between RXDRDY and the next RESUME task to avoid TWI module lock-up.
+                cortex_m::asm::delay(80); // 80 cycles ≈ 5 µs at 16 MHz
             }
 
             self.0.shorts.write(|w| w.bb_stop().enabled());
+            cortex_m::asm::delay(80);
             self.0.tasks_resume.write(|w| unsafe { w.bits(1) });
             *last = self.recv_byte()?;
         } else {
             self.send_stop()?;
         }
+
         Ok(())
     }
 }
