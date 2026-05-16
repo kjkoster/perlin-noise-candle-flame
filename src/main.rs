@@ -98,7 +98,7 @@ struct Flame {
     motion_energy: u32,
 }
 impl Flame {
-    const MOTION_GAIN: u32 = 10;
+    const MOTION_GAIN: u32 = 12;
     const MOTION_DECAY: u32 = 253;
     const AMPLITUDE_DIVISOR: i64 = 400;
 
@@ -147,7 +147,7 @@ impl Flame {
     // +-43000 range (using `i64`) and then map that onto the 16 values of the PWM
     // cycle.
 
-    fn brightness(&self, led_index: usize, raw: i32) -> u32 {
+    fn brightness(&self, led_index: usize, raw: i16) -> u32 {
         let amplitude_scale: i64 = 256 + self.motion_energy as i64 / Flame::AMPLITUDE_DIVISOR;
         let scaled: i64 = (raw as i64 * amplitude_scale) >> 8;
         let floor: i64 = Flame::LED_FLOOR[led_index] as i64;
